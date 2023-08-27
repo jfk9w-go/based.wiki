@@ -59,7 +59,7 @@
 				
 				<option value="file1">github.com/jfk9w-go/based/goroutine.go (100.0%)</option>
 				
-				<option value="file2">github.com/jfk9w-go/based/locker.go (43.3%)</option>
+				<option value="file2">github.com/jfk9w-go/based/locker.go (44.1%)</option>
 				
 				<option value="file3">github.com/jfk9w-go/based/ref.go (78.0%)</option>
 				
@@ -186,10 +186,6 @@ func (fn LockerFunc) Lock(ctx context.Context) (context.Context, context.CancelF
 type Lockers []Locker
 
 func (ls Lockers) Lock(ctx context.Context) (context.Context, context.CancelFunc) <span class="cov0" title="0">{
-        return ReentrantLock(ctx, ls, 1, ls.doLock)
-}</span>
-
-func (ls Lockers) doLock(ctx context.Context) (context.Context, context.CancelFunc) <span class="cov0" title="0">{
         var (
                 cancels []context.CancelFunc
                 cancel  context.CancelFunc
