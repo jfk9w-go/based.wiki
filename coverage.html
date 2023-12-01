@@ -61,7 +61,7 @@
 				
 				<option value="file2">github.com/jfk9w-go/based/locker.go (44.1%)</option>
 				
-				<option value="file3">github.com/jfk9w-go/based/ref.go (78.0%)</option>
+				<option value="file3">github.com/jfk9w-go/based/ref.go (70.0%)</option>
 				
 				<option value="file4">github.com/jfk9w-go/based/signal.go (0.0%)</option>
 				
@@ -127,14 +127,14 @@ func (gr *goroutine) Cancel() <span class="cov8" title="1">{
 }</span>
 
 func (gr *goroutine) Join(ctx context.Context) error <span class="cov8" title="1">{
-        _, err := gr.join(ctx)
+        _, err := gr.join.Get(ctx)
         return err
 }</span>
 
 // Go starts the provided function in a new goroutine and returns the Goroutine handle.
 func Go(ctx context.Context, fn func(ctx context.Context)) Goroutine <span class="cov8" title="1">{
         ctx, cancel := context.WithCancel(ctx)
-        join := Future[Unit](ctx, func(ctx context.Context) (_ Unit, _ error) </span><span class="cov8" title="1">{
+        join := FutureFuncRef[Unit](ctx, func(ctx context.Context) (_ Unit, _ error) </span><span class="cov8" title="1">{
                 defer cancel()
                 fn(ctx)
                 return
@@ -339,16 +339,28 @@ func ReentrantLock(ctx context.Context, key any, requiredLevel uint, lock Locker
 
 import (
         "context"
+        "sync"
         "sync/atomic"
 
         "github.com/pkg/errors"
 )
 
 // Ref references a value which may require calculation.
-type Ref[T any] func(ctx context.Context) (T, error)
+type Ref[T any] interface {
+        Get(ctx context.Context) (T, error)
+}
 
-// Safe calls Ref with panic handling and other safeguards.
-func (ref Ref[T]) Safe(ctx context.Context) (result T, err error) <span class="cov8" title="1">{
+type FuncRef[T any] func(ctx context.Context) (T, error)
+
+func (r FuncRef[T]) Get(ctx context.Context) (T, error) <span class="cov8" title="1">{
+        return r(ctx)
+}</span>
+
+type safeRef[T any] struct {
+        ref Ref[T]
+}
+
+func (r *safeRef[T]) Get(ctx context.Context) (result T, err error) <span class="cov8" title="1">{
         defer func() </span><span class="cov8" title="1">{
                 if r := recover(); r != nil </span><span class="cov8" title="1">{
                         if r, ok := r.(error); ok </span><span class="cov8" title="1">{
@@ -360,86 +372,132 @@ func (ref Ref[T]) Safe(ctx context.Context) (result T, err error) <span class="c
                 }
         }()
 
-        <span class="cov8" title="1">if ref == nil </span><span class="cov0" title="0">{
+        <span class="cov8" title="1">if r.ref == nil </span><span class="cov0" title="0">{
                 err = errors.New("ref is nil")
                 return
         }</span>
 
-        <span class="cov8" title="1">result, err = ref(ctx)
+        <span class="cov8" title="1">result, err = r.ref.Get(ctx)
         return</span>
 }
 
-// Lazy creates a Ref with on-demand execution of the provided Ref.
-// The result of the first execution will be cached and returned immediately for all consequent calls.
-func Lazy[T any](ref Ref[T]) Ref[T] <span class="cov8" title="1">{
-        var (
-                result T
-                err    error
-                mu     RWMutex
+// SafeRef calls Ref with panic handling and other safeguards.
+func SafeRef[T any](ref Ref[T]) Ref[T] <span class="cov8" title="1">{
+        if ref, ok := ref.(*safeRef[T]); ok </span><span class="cov0" title="0">{
+                return ref
+        }</span>
 
-                zero    T
-                started atomic.Bool
-                done    atomic.Bool
-        )
-
-        return func(ctx context.Context) (T, error) </span><span class="cov8" title="1">{
-                if !done.Load() </span><span class="cov8" title="1">{
-                        if started.CompareAndSwap(false, true) </span><span class="cov8" title="1">{
-                                ctx, cancel := mu.Lock(ctx)
-                                defer cancel()
-                                if err := ctx.Err(); err != nil </span><span class="cov0" title="0">{
-                                        return zero, err
-                                }</span>
-
-                                <span class="cov8" title="1">result, err = ref.Safe(ctx)
-                                done.Store(true)</span>
-                        } else<span class="cov0" title="0"> {
-                                ctx, cancel := mu.RLock(ctx)
-                                defer cancel()
-                                if err := ctx.Err(); err != nil </span><span class="cov0" title="0">{
-                                        return zero, err
-                                }</span>
-                        }
-                }
-
-                <span class="cov8" title="1">return result, err</span>
-        }
+        <span class="cov8" title="1">return &amp;safeRef[T]{
+                ref: ref,
+        }</span>
 }
 
-// Future represents a result of an asynchronous computation that may or may not be available yet.
-func Future[T any](ctx context.Context, ref Ref[T]) Ref[T] <span class="cov8" title="1">{
-        var (
-                result T
-                err    error
-                mu     RWMutex
+func SafeFuncRef[T any](ref Ref[T]) Ref[T] <span class="cov0" title="0">{
+        return SafeRef[T](ref)
+}</span>
 
-                zero T
-                done atomic.Bool
-        )
+type lazyRef[T any] struct {
+        ref Ref[T]
 
-        ctx, cancel := mu.Lock(ctx)
-        go func() </span><span class="cov8" title="1">{
-                defer cancel()
-                if err = ctx.Err(); err != nil </span><span class="cov0" title="0">{
-                        return
-                }</span>
+        result  T
+        err     error
+        mu      RWMutex
+        start   sync.WaitGroup
+        started atomic.Bool
+        done    atomic.Bool
+}
 
-                <span class="cov8" title="1">result, err = ref.Safe(ctx)
-                done.Store(true)</span>
-        }()
+func (r *lazyRef[T]) Get(ctx context.Context) (T, error) <span class="cov8" title="1">{
+        var zero T
+        if !r.done.Load() </span><span class="cov8" title="1">{
+                if r.started.CompareAndSwap(false, true) </span><span class="cov8" title="1">{
+                        ctx, cancel := r.mu.Lock(ctx)
+                        defer cancel()
+                        r.start.Done()
+                        if r.err = ctx.Err(); r.err != nil </span><span class="cov0" title="0">{
+                                return zero, r.err
+                        }</span>
 
-        <span class="cov8" title="1">return func(ctx context.Context) (T, error) </span><span class="cov8" title="1">{
-                if !done.Load() </span><span class="cov8" title="1">{
-                        ctx, cancel := mu.RLock(ctx)
+                        <span class="cov8" title="1">r.result, r.err = SafeRef(r.ref).Get(ctx)
+                        r.ref = nil
+                        r.done.Store(true)</span>
+                } else<span class="cov0" title="0"> {
+                        r.start.Wait()
+                        ctx, cancel := r.mu.RLock(ctx)
                         defer cancel()
                         if err := ctx.Err(); err != nil </span><span class="cov0" title="0">{
                                 return zero, err
                         }</span>
                 }
-
-                <span class="cov8" title="1">return result, err</span>
         }
+
+        <span class="cov8" title="1">return r.result, r.err</span>
 }
+
+func (r *lazyRef[T]) Close() error <span class="cov0" title="0">{
+        _, cancel := r.mu.RLock(context.Background())
+        defer cancel()
+        return Close(r.result)
+}</span>
+
+// LazyRef creates a Ref with on-demand execution of the provided Ref.
+// The result of the first execution will be cached and returned immediately for all consequent calls.
+func LazyRef[T any](ref Ref[T]) Ref[T] <span class="cov8" title="1">{
+        r := &amp;lazyRef[T]{ref: ref}
+        r.start.Add(1)
+        return r
+}</span>
+
+func LazyFuncRef[T any](ref FuncRef[T]) Ref[T] <span class="cov8" title="1">{
+        return LazyRef[T](ref)
+}</span>
+
+type futureRef[T any] struct {
+        result T
+        err    error
+        mu     RWMutex
+        done   atomic.Bool
+}
+
+func (r *futureRef[T]) Get(ctx context.Context) (T, error) <span class="cov8" title="1">{
+        var zero T
+        if !r.done.Load() </span><span class="cov8" title="1">{
+                ctx, cancel := r.mu.RLock(ctx)
+                defer cancel()
+                if err := ctx.Err(); err != nil </span><span class="cov0" title="0">{
+                        return zero, err
+                }</span>
+        }
+
+        <span class="cov8" title="1">return r.result, r.err</span>
+}
+
+func (r *futureRef[T]) Close() error <span class="cov0" title="0">{
+        _, cancel := r.mu.RLock(context.Background())
+        defer cancel()
+        return Close(r.result)
+}</span>
+
+// FutureRef represents a result of an asynchronous computation that may or may not be available yet.
+func FutureRef[T any](ctx context.Context, ref Ref[T]) Ref[T] <span class="cov8" title="1">{
+        r := new(futureRef[T])
+        ctx, cancel := r.mu.Lock(ctx)
+        go func() </span><span class="cov8" title="1">{
+                defer cancel()
+                if r.err = ctx.Err(); r.err != nil </span><span class="cov0" title="0">{
+                        return
+                }</span>
+
+                <span class="cov8" title="1">r.result, r.err = SafeRef(ref).Get(ctx)
+                r.done.Store(true)</span>
+        }()
+
+        <span class="cov8" title="1">return r</span>
+}
+
+func FutureFuncRef[T any](ctx context.Context, ref FuncRef[T]) Ref[T] <span class="cov8" title="1">{
+        return FutureRef[T](ctx, ref)
+}</span>
 </pre>
 		
 		<pre class="file" id="file4" style="display: none">package based
@@ -467,17 +525,31 @@ func AwaitSignal(ctx context.Context, signals ...os.Signal) error <span class="c
 		<pre class="file" id="file5" style="display: none">package based
 
 import (
+        "io"
+
         "github.com/go-playground/validator/v10"
 )
 
 // Validate is a default shared validator.Validate instance.
-var Validate = validator.New()
+var validate = validator.New()
+
+func Validate(value any) error <span class="cov0" title="0">{
+        return validate.Struct(value)
+}</span>
 
 // Unit represents an empty type, similar to Unit in Scala.
 type Unit struct{}
 
 // Nop is an empty function.
 func Nop() {<span class="cov0" title="0">}</span>
+
+func Close(value any) error <span class="cov0" title="0">{
+        if closer, ok := value.(io.Closer); ok </span><span class="cov0" title="0">{
+                return closer.Close()
+        }</span>
+
+        <span class="cov0" title="0">return nil</span>
+}
 </pre>
 		
 		<pre class="file" id="file6" style="display: none">package based
